@@ -3,3 +3,6 @@
 
 # 本地/CI 编译产物，不入库（二进制发 Release）
 *.exe
+
+# 异动服务运行时写入的交易日状态文件，本机产物不入库
+**/data/unusual-buffer-date

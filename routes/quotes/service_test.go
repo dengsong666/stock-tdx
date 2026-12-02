@@ -49,6 +49,12 @@ func TestServiceFetchAndHostFailover(t *testing.T) {
 				"buy_price_limit":    float64(1421.21),
 				"server_update_date": uint32(20260724),
 				"server_update_time": uint32(153057),
+				"vol":                uint32(27555),
+				"amount":             float32(4071318784),
+				"main_net_amount":    float32(447284224),
+				"ddx":                float32(0.024165649),
+				"ddy":                float32(6.422003),
+				"ddz":                float32(0.7980006),
 			},
 		},
 		{
@@ -100,6 +106,12 @@ func TestServiceFetchAndHostFailover(t *testing.T) {
 	quote := result.Quotes["600519"]
 	if quote.Price != 1297.41 || quote.Change != 0.42 || quote.LimitUpPrice != 1421.21 {
 		t.Fatalf("unexpected quote: %#v", quote)
+	}
+	if quote.Volume != 27555 || quote.Amount != 4071318784 || quote.MainNetAmount != 447284224 {
+		t.Fatalf("unexpected volume/amount/main net: %#v", quote)
+	}
+	if quote.DDX != 0.0242 || quote.DDY != 6.422 || quote.DDZ != 0.798 {
+		t.Fatalf("unexpected ddx/ddy/ddz: %#v", quote)
 	}
 	if quote.UpdatedAt != "2026-07-24 15:30:57" {
 		t.Fatalf("unexpected updated_at: %q", quote.UpdatedAt)

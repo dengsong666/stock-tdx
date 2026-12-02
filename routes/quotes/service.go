@@ -14,8 +14,11 @@ import (
 
 const defaultTimeoutSec = 3
 
-// quoteFieldBitmap 只启用昨收、开高低收、更新时间、价格精度和涨停价。
-var quoteFieldBitmap = [20]byte{0x1f, 0x00, 0x18, 0x80, 0x01}
+// quoteFieldBitmap 启用昨收、开高低收、成交量、成交额、更新时间、价格精度、涨停价，
+// 以及资金流字段：今日主力净额（位 0x38）与 DDX/DDY/DDZ（位 0x73~0x75）。
+// DDX 与同花顺「dde大单净量」、主力净额与「dde大单净额」同口径（2026-12-02 实测相关 0.99），
+// 但两家大单阈值不同，数值系统性偏大约 3.5%，不能与同花顺字段混用。
+var quoteFieldBitmap = [20]byte{0xbf, 0x00, 0x18, 0x80, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x38}
 
 // StockQuote 是提供给内部业务服务的统一股票行情结构。
 type StockQuote struct {
@@ -27,6 +30,12 @@ type StockQuote struct {
 	Open          float64 `json:"open"`
 	PreviousClose float64 `json:"prev_close"`
 	LimitUpPrice  float64 `json:"limit_up_price"`
+	Volume        float64 `json:"vol"`             // 今日成交量（手）
+	Amount        float64 `json:"amount"`          // 今日成交额（元）
+	MainNetAmount float64 `json:"main_net_amount"` // 今日主力（大单）净额（元）
+	DDX           float64 `json:"ddx"`             // 当日累计大单净量（占流通盘 %）
+	DDY           float64 `json:"ddy"`             // 涨跌动因，口径待确认
+	DDZ           float64 `json:"ddz"`             // 大单差分，口径待确认
 	UpdatedAt     string  `json:"updated_at"`
 }
 
@@ -257,6 +266,12 @@ func stockQuoteFromItem(code string, values map[string]any) StockQuote {
 		Open:          roundTo(numberValue(values["open"]), decimalPoint),
 		PreviousClose: previousClose,
 		LimitUpPrice:  limitUpPrice,
+		Volume:        numberValue(values["vol"]),
+		Amount:        math.Round(numberValue(values["amount"])),
+		MainNetAmount: math.Round(numberValue(values["main_net_amount"])),
+		DDX:           roundTo(numberValue(values["ddx"]), 4),
+		DDY:           roundTo(numberValue(values["ddy"]), 4),
+		DDZ:           roundTo(numberValue(values["ddz"]), 4),
 		UpdatedAt:     formatUpdatedAt(uint32Value(values["server_update_date"]), uint32Value(values["server_update_time"])),
 	}
 }

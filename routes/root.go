@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bensema/gotdx/routes/activebuy"
 	"github.com/bensema/gotdx/routes/auction"
 	"github.com/bensema/gotdx/routes/boards"
 	"github.com/bensema/gotdx/routes/kline"
@@ -36,6 +37,7 @@ func NewRootHandler(webHandler http.Handler, client unusual.MACMarketMonitorClie
 	quotes.Register(mux, quotes.NewService())
 	kline.Register(mux, kline.NewService())
 	auction.Register(mux, auction.NewService())
+	activebuy.Register(mux, activebuy.NewService())
 	opening.Register(mux, opening.NewService())
 	boards.Register(mux, boards.NewService())
 	mux.HandleFunc(HealthPath, handleHealth)

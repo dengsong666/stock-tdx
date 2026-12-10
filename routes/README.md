@@ -9,7 +9,6 @@ routes/
 ├── quotes/   # TDX 批量股票行情
 ├── kline/    # 单股票时间区间 K 线
 ├── auction/  # 批量股票多日竞价金额
-├── activebuy/ # 单只股票分时主动买入净额
 └── opening/  # 批量股票某日开盘成交（09:25 竞价成交与 09:30 后第一笔）
 ```
 
@@ -24,7 +23,6 @@ routes/
 - `/api/stock/kline`：单股票时间区间 K 线
 - `/api/stock/auction-amounts`：批量股票多日竞价金额
 - `/api/stock/opening-trades`：批量股票某日开盘成交
-- `/api/stock/active-buy-net`：单只股票分时主动买入净额
 
 以上地址（`/api/health` 除外）都需要带共享 JWT，浏览器侧推荐经主站 `/api/proxy/tdx/**` 访问，详见“CORS 与鉴权”。
 
@@ -76,43 +74,6 @@ Content-Type: application/json
 MAC 分笔从收盘往前分页，历史日要翻完整天（约 5 页）才拿得到开盘那头；盘中 09:31 前后查当天只有一页。
 每次 HTTP 请求复用一条 MAC 短连接；某只股票查询失败时断开并换下一个主站**新建**连接重试（gotdx 的 `Disconnect` 会把客户端永久标记为关闭，
 不能复用），全部主站都失败才整批返回 502。供 adata 采集 `bid_strong.open_first_price`（模型的第一笔价买入口径）。
-
-## 单只股票分时主动买入净额
-
-```http
-POST /api/stock/active-buy-net
-Content-Type: application/json
-
-{"code":"000001","date":"20261204"}
-```
-
-`code` 为六位沪深北 A 股代码；`date` 为 `YYYYMMDD` 交易日，可省略，省略时取最新交易日。返回按分钟聚合的主动买、主动卖金额与净额，
-金额单位元、成交量单位手：
-
-```json
-{
-  "code": 0,
-  "msg": "success",
-  "data": {
-    "code": "000001",
-    "date": "20261204",
-    "points": [
-      {"time":"09:30","buy_amount":12004,"sell_amount":5005,"net_amount":6999,"buy_vol":12,"sell_vol":5,"net_vol":7},
-      {"time":"09:31","buy_amount":0,"sell_amount":1010,"net_amount":-1010,"buy_vol":0,"sell_vol":1,"net_vol":-1}
-    ],
-    "summary": {"buy_amount":12004,"sell_amount":6015,"net_amount":5989,"buy_vol":12,"sell_vol":6,"net_vol":6}
-  }
-}
-```
-
-分时协议只有价格、均价、量，没有买卖方向；本服务改读 MAC 分笔（约 3 秒一条快照、带方向），按分钟归桶后计算
-`净额 = 主动买金额 − 主动卖金额`、`金额 = 成交价 × 成交量（手）× 100`。`summary` 是全天合计，`points` 按时间升序。
-
-- 方向编码经实测校准：`0` 主动买、`1` 主动卖、`2` 中性（09:25 集合竞价、15:00 收盘竞价），三者成交量之和等于当日累计成交量；
-  编码 `5` 不计入当日成交量，按非成交记录剔除。中性与未知编码都不参与净额。
-- 方向是通达信按成交价与盘口比较推断的主动买卖，与 Level-2 逐笔委托口径可能有差异；集合竞价没有主动方向，因此不计入分钟净额。
-- MAC 分笔从收盘往前分页，历史日要翻约 5 页；每次 HTTP 请求新建一条 MAC 短连接，失败时换下一个主站新建连接重试，全部失败返回 502。
-- 非交易日、停牌或当天没有成交时返回 `points: []` 与全零 `summary`，不当作错误。
 
 ## 批量股票多日竞价金额
 

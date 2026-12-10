@@ -95,7 +95,7 @@
 
 除非用户明确说不要，否则默认至少确认：
 
-- 已格式化
+- 已格式化：提交前由 `.githooks/pre-commit` 强制检查 gofmt 与 `go vet`，不过就拒绝提交；新克隆后先执行一次 `git config core.hooksPath .githooks`。gofmt 必须用 `go env GOROOT` 下那份（PATH 上的 Go 1.22 版 gofmt 读不懂新语法，会整片报错）。仓库一律 LF（`.gitattributes`），CRLF 会被 gofmt 判成格式不对。别用 `--no-verify` 绕过。为什么：2026-12-10 web 一次提交只跑了 lint、漏了格式检查，CI 在 oxfmt 失败，web 镜像没发布、线上停在旧版，而已部署的 tdx 已删掉旧接口。
 - 相关测试已补或已有覆盖
 - `go test ./...` 已通过，或已说明原因
 - 若是公开能力变更，`README.md`、`examples/`、`cmd/webviewer/query.go` 已同步

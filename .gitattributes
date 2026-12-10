@@ -1,0 +1,2 @@
+# 仓库内一律 LF：Windows 下 core.autocrlf=true 会把工作区转成 CRLF，gofmt 会把每个文件都判成格式不对。
+* text=auto eol=lf

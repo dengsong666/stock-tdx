@@ -1,0 +1,17 @@
+#!/bin/sh
+# 提交前强制检查：gofmt 格式与 go vet，任一不过就拒绝提交。
+# 为什么：2026-12-10 web 一次提交漏跑格式检查，CI 失败、镜像没发布、线上停在旧版；各仓库统一在提交前把关。
+# gofmt 必须用 go 当前工具链自带的那份（`go env GOROOT`）：PATH 上的 gofmt 可能是旧版，读不懂新语法会整片报错。
+# 启用：git config core.hooksPath .githooks（见 AGENTS.md）。
+set -e
+GOFMT="$(go env GOROOT)/bin/gofmt"
+UNFORMATTED=$(git ls-files -z '*.go' | xargs -0 "$GOFMT" -l)
+if [ -n "$UNFORMATTED" ]; then
+  echo "$UNFORMATTED" >&2
+  echo "提交被拒绝：以上文件 gofmt 未通过，先运行 \"$GOFMT\" -w <文件> 再提交。" >&2
+  exit 1
+fi
+if ! go vet ./...; then
+  echo "提交被拒绝：go vet 未通过。" >&2
+  exit 1
+fi

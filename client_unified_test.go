@@ -2,6 +2,7 @@ package gotdx
 
 import (
 	"testing"
+	"time"
 
 	"github.com/bensema/gotdx/proto"
 	"github.com/bensema/gotdx/types"
@@ -174,5 +175,24 @@ func TestApplyMACSymbolBarTurnover(t *testing.T) {
 func TestRound2(t *testing.T) {
 	if got := round2(1.235); got != 1.24 {
 		t.Fatalf("unexpected rounded value: %.2f", got)
+	}
+}
+
+func TestOpeningBarUsesFirstTradeAndRollsPreClose(t *testing.T) {
+	first := proto.SecurityBar{PreClose: 10, Close: 10.2, DateTime: time.Date(2026, 12, 14, 9, 31, 0, 0, time.Local)}
+
+	bar := openingBar(&first, 10.1, 5)
+
+	if bar.Open != 10.1 || bar.High != 10.1 || bar.Low != 10.1 || bar.Close != 10.1 {
+		t.Fatalf("09:30 线开高低收应都取首笔成交价: %+v", bar)
+	}
+	if bar.PreClose != 10 || first.PreClose != 10.1 {
+		t.Fatalf("09:30 线沿用原昨收、09:31 线昨收改为首笔价: %v / %v", bar.PreClose, first.PreClose)
+	}
+	if bar.Vol != 5 || bar.Amount != 5*10.1*100 {
+		t.Fatalf("量额口径不对: %v / %v", bar.Vol, bar.Amount)
+	}
+	if got := bar.DateTime.Format("15:04"); got != "09:30" {
+		t.Fatalf("时间应为 09:30，得到 %s", got)
 	}
 }

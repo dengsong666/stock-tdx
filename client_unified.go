@@ -210,38 +210,16 @@ func (client *Client) StockKLine930(category uint16, market uint8, code string, 
 			list := make([]proto.SecurityBar, 0)
 			for _, v := range reply.List {
 				if v.DateTime.Format(time.TimeOnly) == "09:31:00" {
-					data := proto.SecurityBar{}
-					if cast.ToUint32(v.DateTime.Format("20060102")) == info.Date {
+					day := cast.ToUint32(v.DateTime.Format("20060102"))
+					if day == info.Date {
 						// 当日：拉取当日全部逐笔成交，取首笔作为 09:30 线价格。
-						if trans, err := client.StockFullTransaction(market, code); err == nil {
-							data.Open = trans[0].Price
-							data.High = trans[0].Price
-							data.Low = trans[0].Price
-							data.Close = trans[0].Price
-							data.PreClose = v.PreClose
-							data.Vol = cast.ToFloat64(trans[0].Vol)
-							data.Amount = cast.ToFloat64(trans[0].Vol) * trans[0].Price * 100
-							data.DateTime = time.Date(v.DateTime.Year(), v.DateTime.Month(), v.DateTime.Day(), 9, 30, 0, 0, v.DateTime.Location())
-							v.PreClose = trans[0].Price
-							data.RiseRate = data.GetRiseRate()
-							data.RisePrice = data.GetRisePrice()
-							list = append(list, data)
+						if trans, err := client.StockFullTransaction(market, code); err == nil && len(trans) > 0 {
+							list = append(list, openingBar(&v, trans[0].Price, trans[0].Vol))
 						}
 					} else {
 						// 历史日期：拉取当日历史逐笔成交重建 09:30 线。
-						if trans, err := client.StockHistoryFullTransaction(cast.ToUint32(v.DateTime.Format("20060102")), market, code); err == nil {
-							data.Open = trans[0].Price
-							data.High = trans[0].Price
-							data.Low = trans[0].Price
-							data.Close = trans[0].Price
-							data.PreClose = v.PreClose
-							data.Vol = cast.ToFloat64(trans[0].Vol)
-							data.Amount = cast.ToFloat64(trans[0].Vol) * trans[0].Price * 100
-							data.DateTime = time.Date(v.DateTime.Year(), v.DateTime.Month(), v.DateTime.Day(), 9, 30, 0, 0, v.DateTime.Location())
-							v.PreClose = trans[0].Price
-							data.RiseRate = data.GetRiseRate()
-							data.RisePrice = data.GetRisePrice()
-							list = append(list, data)
+						if trans, err := client.StockHistoryFullTransaction(day, market, code); err == nil && len(trans) > 0 {
+							list = append(list, openingBar(&v, trans[0].Price, trans[0].Vol))
 						}
 					}
 				}
@@ -251,6 +229,25 @@ func (client *Client) StockKLine930(category uint16, market uint8, code string, 
 			reply.Count = uint16(len(list))
 		}
 	}
+}
+
+// openingBar 用首笔成交构造 09:30 首根 K 线（开高低收都取首笔成交价），并把 09:31 线的昨收改成该价。
+// 逐笔为空（停牌、当日尚无成交）时调用方不补这根线：此前直接取 trans[0] 会越界，整批导出随之崩溃。
+func openingBar(first *proto.SecurityBar, price float64, vol int) proto.SecurityBar {
+	data := proto.SecurityBar{
+		Open:     price,
+		High:     price,
+		Low:      price,
+		Close:    price,
+		PreClose: first.PreClose,
+		Vol:      cast.ToFloat64(vol),
+		Amount:   cast.ToFloat64(vol) * price * 100,
+		DateTime: time.Date(first.DateTime.Year(), first.DateTime.Month(), first.DateTime.Day(), 9, 30, 0, 0, first.DateTime.Location()),
+	}
+	first.PreClose = price
+	data.RiseRate = data.GetRiseRate()
+	data.RisePrice = data.GetRisePrice()
+	return data
 }
 
 // StockFullKLine 自动向前翻页拉取 K 线，直到回调命中某根 K 线或历史取完为止。

@@ -4,8 +4,10 @@
 // 运行示例：
 //
 //	go run ./examples/minute_export -codes codes.json -out bars.csv.gz -period 5m -pages 30 -workers 32
+//	go run ./examples/minute_export -all -out bars.csv.gz -period 1m -pages 6
 //
 // `codes.json` 形如 `[{"code":"000001","market":0}]`，`market` 0 = 深市、1 = 沪市。
+// `-all` 改从服务端证券列表取沪深全部 A 股（不含北交所），与 `-codes` 二选一。
 // 输出无表头，列序 `code,dt,open,high,low,close,vol,amount`，`dt` 为 `YYYYMMDDHHMM`；
 // 已按 (code, 时间) 去重并按时间升序。分页从最新一根往回翻，`-pages 0` 表示翻到历史尽头或上限。
 package main
@@ -41,6 +43,31 @@ type spec struct {
 	Market int    `json:"market"`
 }
 
+// allAShares 从服务端证券列表取沪深全部 A 股：深市 0 开头与 30 开头、沪市 6 开头（types.IsSZStock / IsSHStock），
+// 不含北交所、指数、基金与债券。任一市场列表拉取失败即返回错误，不输出残缺清单。
+func allAShares(timeoutSec int) ([]spec, error) {
+	hosts := gotdx.MainHostAddresses()
+	client := gotdx.New(gotdx.WithTCPAddress(hosts[0]), gotdx.WithTCPAddressPool(hosts[1:]...), gotdx.WithTimeoutSec(timeoutSec))
+	defer client.Disconnect()
+	var specs []spec
+	for _, m := range []struct {
+		market int
+		suffix string
+		match  func(string) bool
+	}{{0, ".SZ", types.IsSZStock}, {1, ".SH", types.IsSHStock}} {
+		list, err := client.StockAll(uint8(m.market))
+		if err != nil {
+			return nil, fmt.Errorf("拉取市场 %d 证券列表失败: %w", m.market, err)
+		}
+		for _, item := range list {
+			if m.match(item.Code + m.suffix) {
+				specs = append(specs, spec{Code: item.Code, Market: m.market})
+			}
+		}
+	}
+	return specs, nil
+}
+
 func fetchOne(client *gotdx.Client, s spec, category uint16, pages int) []proto.SecurityBar {
 	var all []proto.SecurityBar
 	for p := 0; p < pages; p++ {
@@ -71,14 +98,15 @@ func fetchOne(client *gotdx.Client, s spec, category uint16, pages int) []proto.
 
 func main() {
 	codesPath := flag.String("codes", "", "股票清单 JSON（[{code,market}]）")
+	all := flag.Bool("all", false, "拉沪深全部 A 股（不含北交所），与 -codes 二选一")
 	outPath := flag.String("out", "bars.csv.gz", "输出 gzip CSV 路径")
 	periodName := flag.String("period", "1m", "K 线周期：1m 或 5m")
 	workers := flag.Int("workers", 32, "并发连接数")
 	pages := flag.Int("pages", 20, "单票最多翻页数（每页 699 根；0 表示翻到尽头，上限 40）")
 	timeoutSec := flag.Int("timeout", 10, "单次请求超时秒数")
 	flag.Parse()
-	if *codesPath == "" {
-		log.Fatal("必须指定 -codes")
+	if (*codesPath == "") == !*all {
+		log.Fatal("-codes 与 -all 必须且只能指定一个")
 	}
 	category, ok := periods[*periodName]
 	if !ok {
@@ -88,13 +116,20 @@ func main() {
 		*pages = 40
 	}
 
-	raw, err := os.ReadFile(*codesPath)
-	if err != nil {
-		log.Fatal(err)
-	}
 	var specs []spec
-	if err := json.Unmarshal(raw, &specs); err != nil {
-		log.Fatal(err)
+	if *all {
+		var err error
+		if specs, err = allAShares(*timeoutSec); err != nil {
+			log.Fatal(err)
+		}
+	} else {
+		raw, err := os.ReadFile(*codesPath)
+		if err != nil {
+			log.Fatal(err)
+		}
+		if err := json.Unmarshal(raw, &specs); err != nil {
+			log.Fatal(err)
+		}
 	}
 	if len(specs) == 0 {
 		log.Fatal("股票清单为空")

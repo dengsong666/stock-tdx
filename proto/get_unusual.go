@@ -40,9 +40,14 @@ type UnusualData struct {
 	Time        string  // 异动时间，格式为时:分:秒，由小时与打包的分秒拆分。
 	Desc        string  // 异动描述中文文字，按事件类型映射得到。
 	Value       string  // 异动展示数值文字，按事件类型格式化得到。
-	Amount      float64 // 金额（元）；HasAmount 为 false 时无意义。
-	HasAmount   bool    // 该类型是否带金额（尾盘组与纯百分比类不带）。
+	Amount      float64 // 金额（元），仅 HasAmount 为真时有效。
+	HasAmount   bool    // 是否有已核对单位的金额。
 	UnusualType uint8   // 异动类型原始编码，1 字节无符号整数。
+	V1          uint8   // 方向或子类型标志。
+	V2          float64 // 异动负载中的第一个单精度浮点数。
+	V3          float64 // 异动负载中的第二个单精度浮点数。
+	V4          uint32  // 异动负载末尾的无符号整数。
+	Flag        uint8   // 负载之后的标志字节。
 }
 
 // NewGetUnusual 构造主力监控异动查询对象。
@@ -98,9 +103,10 @@ func (obj *GetUnusual) ParseResponse(header *RespHeader, data []byte) error {
 	obj.respHeader = header
 
 	// 头部 2 字节：事件条数。
-	if err := binary.Read(bytes.NewBuffer(data[:2]), binary.LittleEndian, &obj.reply.Count); err != nil {
-		return err
+	if len(data) < 2 {
+		return io.ErrUnexpectedEOF
 	}
+	obj.reply.Count = binary.LittleEndian.Uint16(data[:2])
 
 	for i := uint16(0); i < obj.reply.Count; i++ {
 		// 第 i 条记录起始位置：跳过头部 2 字节后每条定长 32 字节。
@@ -109,31 +115,7 @@ func (obj *GetUnusual) ParseResponse(header *RespHeader, data []byte) error {
 			return io.ErrUnexpectedEOF
 		}
 
-		// 偏移 0：2 字节市场代码。
-		market := binary.LittleEndian.Uint16(data[base : base+2])
-		// 偏移 2：6 字节定长证券代码，按 `GBK` 还原。
-		code := Utf8ToGbk(data[base+2 : base+8])
-		// 偏移 9：1 字节事件类型原始编码。
-		eventType := data[base+9]
-		// 偏移 11：2 字节事件序号。
-		index := binary.LittleEndian.Uint16(data[base+11 : base+13])
-		// 偏移 15 起 13 字节类型负载，按事件类型码解析出中文描述、展示数值与金额。
-		decoded := unpackUnusualByType(eventType, data[base+15:base+28])
-		// 小时存于；分钟与秒打包在的无符号短整数中，按整除 100 与取余 100 拆分。
-		hour := int(data[base+29])
-		minuteSec := int(binary.LittleEndian.Uint16(data[base+30 : base+32]))
-
-		obj.reply.List = append(obj.reply.List, UnusualData{
-			Index:       index,
-			Market:      market,
-			Code:        code,
-			Time:        fmt.Sprintf("%02d:%02d:%02d", hour, minuteSec/100, minuteSec%100),
-			Desc:        decoded.Desc,
-			Value:       decoded.Value,
-			Amount:      decoded.Amount,
-			HasAmount:   decoded.HasAmount,
-			UnusualType: eventType,
-		})
+		obj.reply.List = append(obj.reply.List, decodeUnusualRecord(data[base:base+32]))
 	}
 
 	return nil
@@ -144,99 +126,101 @@ func (obj *GetUnusual) Response() *GetUnusualReply {
 	return obj.reply
 }
 
-// unusualDecoded 是一条异动事件按类型解码后的展示数据。
-//
-// `Amount` 是**成交/挂单金额（元）**，只对带资金含义的类型有效；`HasAmount` 为 false 时无意义。
-// 各类型的原始单位并不相同（2026-11-27 用通达信客户端截图逐条核对）：
-//   - 主力买卖、大单托盘/压盘、竞价试买：第三段是**股数**，金额 = 股数 × 价格；
-//   - 涨跌停组（封/打开/逼近/大减）：第三段是**封单量（手）**，金额 = 手数 × 价格 × 100；
-//   - 尾盘组（0x15）：单位无法确认（疑似万元），**不计算金额**，避免给出错数。
-//
-// ⚠ 涨跌停组的两个数值段取的是偏移 2:6 与 6:10，与 v2/v3（偏移 1:5、5:9）不同，
-// 所以金额只能在这里算，调用方不要拿 v2/v3 复算。
-type unusualDecoded struct {
-	Desc      string
-	Value     string
-	Amount    float64
-	HasAmount bool
-}
-
-// moneyDecoded 组装「描述 + 展示文本 + 金额（元）」三件套。
-func moneyDecoded(desc, value string, amount float64) unusualDecoded {
-	return unusualDecoded{Desc: desc, Value: value, Amount: amount, HasAmount: true}
-}
-
-// unpackUnusualByType 按事件类型码解析类型负载，返回中文描述、展示数值与金额（元）。
-//
-// 参数 `eventType` 为事件类型原始编码，`data` 为该事件对应的类型负载字节；
-// 无法识别的类型或负载长度不足时返回零值结构体。
-func unpackUnusualByType(eventType byte, data []byte) unusualDecoded {
-	// 负载不足 13 字节时无法取齐四个字段，安全返回空。
-	if len(data) < 13 {
-		return unusualDecoded{}
+// decodeUnusualRecord 解码主站和 MAC 共用的 32 字节异动记录，调用方已检查长度。
+func decodeUnusualRecord(record []byte) UnusualData {
+	minuteSec := binary.LittleEndian.Uint16(record[30:32])
+	item := UnusualData{
+		Index:       binary.LittleEndian.Uint16(record[11:13]),
+		Market:      binary.LittleEndian.Uint16(record[:2]),
+		Code:        Utf8ToGbk(record[2:8]),
+		Time:        formatMarketHMS(int(record[29]), int(minuteSec/100), int(minuteSec%100)),
+		UnusualType: record[9],
+		V1:          record[15],
+		V4:          binary.LittleEndian.Uint32(record[24:28]),
+		Flag:        record[28],
 	}
+	// 涨跌停记录多一个子类型字节，其两个浮点数各后移一字节。V4 仍取负载末四字节。
+	offset := 16
+	if item.UnusualType == 0x14 {
+		offset++
+	}
+	item.V2 = float64(math.Float32frombits(binary.LittleEndian.Uint32(record[offset : offset+4])))
+	item.V3 = float64(math.Float32frombits(binary.LittleEndian.Uint32(record[offset+4 : offset+8])))
+	item.Desc, item.Value = item.formatUnusual(record[16])
+	item.Amount, item.HasAmount = item.unusualAmount()
+	return item
+}
 
-	// 首字节为方向或子类型标志。
-	v1 := data[0]
-	// 其余三段为 4 字节的单精度浮点数。
-	v2 := math.Float32frombits(binary.LittleEndian.Uint32(data[1:5]))
-	v3 := math.Float32frombits(binary.LittleEndian.Uint32(data[5:9]))
-	v4 := math.Float32frombits(binary.LittleEndian.Uint32(data[9:13]))
+// 大单托盘的价格按本地核对的浮点位模式读取，V4 本身仍保存上游原始整数。
+func (item *UnusualData) supportPrice() (float64, bool) {
+	price := float64(math.Float32frombits(item.V4))
+	return price, price > 0 && !math.IsInf(price, 0)
+}
 
-	switch eventType {
-	case 0x03:
-		// 主力买卖：第二段成交价、第三段成交股数。
-		value := fmt.Sprintf("%.2f/%.2f", v2, v3)
-		amount := float64(v3) * float64(v2)
-		if v1 == 0x00 {
-			return moneyDecoded("主力买入", value, amount)
+func (item *UnusualData) unusualAmount() (float64, bool) {
+	switch item.UnusualType {
+	case 0x03, 0x11, 0x13: // 主力买卖、大单压盘、竞价试买，数量为股。
+		return item.V2 * item.V3, true
+	case 0x10:
+		if price, ok := item.supportPrice(); ok {
+			return price * item.V3, true
 		}
-		return moneyDecoded("主力卖出", value, amount)
+	case 0x14: // 已识别的涨跌停子类型，封单量为手。
+		if item.Desc != "" {
+			return item.V2 * item.V3 * 100, true
+		}
+	}
+	return 0, false
+}
+
+// formatUnusual 返回中文描述与展示数值，subType 仅用于涨跌停事件。
+func (item *UnusualData) formatUnusual(subType byte) (string, string) {
+	v1, v2, v3 := item.V1, item.V2, item.V3
+	switch item.UnusualType {
+	case 0x03:
+		if v1 == 0x00 {
+			return "主力买入", fmt.Sprintf("%.2f/%.2f", v2, v3)
+		}
+		return "主力卖出", fmt.Sprintf("%.2f/%.2f", v2, v3)
 	case 0x04:
-		return unusualDecoded{Desc: "加速拉升", Value: fmt.Sprintf("%.2f%%", v2*100)}
+		return "加速拉升", fmt.Sprintf("%.2f%%", v2*100)
 	case 0x05:
-		return unusualDecoded{Desc: "加速下跌"}
+		return "加速下跌", ""
 	case 0x06:
-		return unusualDecoded{Desc: "低位反弹", Value: fmt.Sprintf("%.2f%%", v2*100)}
+		return "低位反弹", fmt.Sprintf("%.2f%%", v2*100)
 	case 0x07:
-		return unusualDecoded{Desc: "高位回落", Value: fmt.Sprintf("%.2f%%", v2*100)}
+		return "高位回落", fmt.Sprintf("%.2f%%", v2*100)
 	case 0x08:
-		return unusualDecoded{Desc: "撑杆跳高", Value: fmt.Sprintf("%.2f%%", v2*100)}
+		return "撑杆跳高", fmt.Sprintf("%.2f%%", v2*100)
 	case 0x09:
-		return unusualDecoded{Desc: "平台跳水", Value: fmt.Sprintf("%.2f%%", v2*100)}
+		return "平台跳水", fmt.Sprintf("%.2f%%", v2*100)
 	case 0x0a:
 		if v2 < 0 {
-			return unusualDecoded{Desc: "单笔冲跌", Value: fmt.Sprintf("%.2f%%", v2*100)}
+			return "单笔冲跌", fmt.Sprintf("%.2f%%", v2*100)
 		}
-		return unusualDecoded{Desc: "单笔冲涨", Value: fmt.Sprintf("%.2f%%", v2*100)}
+		return "单笔冲涨", fmt.Sprintf("%.2f%%", v2*100)
 	case 0x0b:
 		if v3 == 0 {
-			return unusualDecoded{Desc: "区间放量平", Value: fmt.Sprintf("%.1f倍", v2)}
+			return "区间放量平", fmt.Sprintf("%.1f倍", v2)
 		}
 		if v3 < 0 {
-			return unusualDecoded{Desc: "区间放量跌", Value: fmt.Sprintf("%.1f倍%.2f%%", v2, v3*100)}
+			return "区间放量跌", fmt.Sprintf("%.1f倍%.2f%%", v2, v3*100)
 		}
-		return unusualDecoded{Desc: "区间放量涨", Value: fmt.Sprintf("%.1f倍%.2f%%", v2, v3*100)}
+		return "区间放量涨", fmt.Sprintf("%.1f倍%.2f%%", v2, v3*100)
 	case 0x0c:
-		return unusualDecoded{Desc: "区间缩量"}
+		return "区间缩量", ""
 	case 0x10:
-		// 大单托盘：价格在第四段、股数在第三段（顺序与其它类型相反）。
-		return moneyDecoded("大单托盘", fmt.Sprintf("%.2f/%.2f", v4, v3), float64(v3)*float64(v4))
-	case 0x11:
-		return moneyDecoded("大单压盘", fmt.Sprintf("%.2f/%.2f", v2, v3), float64(v3)*float64(v2))
-	case 0x12:
-		return unusualDecoded{Desc: "大单锁盘"}
-	case 0x13:
-		return moneyDecoded("竞价试买", fmt.Sprintf("%.2f/%.2f", v2, v3), float64(v3)*float64(v2))
-	case 0x14:
-		// 涨跌停类事件需要更短的子负载（10 字节），长度不足直接返回空。
-		if len(data) < 10 {
-			return unusualDecoded{}
+		if price, ok := item.supportPrice(); ok {
+			return "大单托盘", fmt.Sprintf("%.2f/%.2f", price, v3)
 		}
-		// 子类型码位于负载偏移 1；后两段为偏移 2 与 6 起的 4 字节单精度浮点数。
-		subType := data[1]
-		uv2 := math.Float32frombits(binary.LittleEndian.Uint32(data[2:6]))
-		uv3 := math.Float32frombits(binary.LittleEndian.Uint32(data[6:10]))
+		return "大单托盘", fmt.Sprintf("%.2f/%.2f", float64(item.V4), v3)
+	case 0x11:
+		return "大单压盘", fmt.Sprintf("%.2f/%.2f", v2, v3)
+	case 0x12:
+		return "大单锁盘", ""
+	case 0x13:
+		return "竞价试买", fmt.Sprintf("%.2f/%.2f", v2, v3)
+	case 0x14:
 		// 首字节非零表示下跌方向，决定文案中涨与跌的措辞。
 		direction := "涨"
 		if v1 != 0x00 {
@@ -253,15 +237,8 @@ func unpackUnusualByType(eventType byte, data []byte) unusualDecoded {
 		case 0x05:
 			desc = "打开" + direction + "停"
 		}
-		value := fmt.Sprintf("%.2f/%.2f", uv2, uv3)
-		// 子类型不认识时只给展示文本，不猜封单金额（新子类型的字段布局未必一致）。
-		if desc == "" {
-			return unusualDecoded{Value: value}
-		}
-		// 第三段是封单量（手），一手 100 股。
-		return moneyDecoded(desc, value, float64(uv3)*float64(uv2)*100)
+		return desc, fmt.Sprintf("%.2f/%.2f", v2, v3)
 	case 0x15:
-		// 尾盘组：单位无法确认，只给文案与原文，不算金额。
 		desc := "尾盘打压"
 		switch v1 {
 		case 0x00:
@@ -271,17 +248,17 @@ func unpackUnusualByType(eventType byte, data []byte) unusualDecoded {
 		case 0x02:
 			desc = "尾盘拉升"
 		}
-		return unusualDecoded{Desc: desc, Value: fmt.Sprintf("%.2f%%/%.2f", v2*100, v3)}
+		return desc, fmt.Sprintf("%.2f%%/%.2f", v2*100, v3)
 	case 0x16:
 		if v2 < 0 {
-			return unusualDecoded{Desc: "盘中弱势", Value: fmt.Sprintf("%.2f%%", v2*100)}
+			return "盘中弱势", fmt.Sprintf("%.2f%%", v2*100)
 		}
-		return unusualDecoded{Desc: "盘中强势", Value: fmt.Sprintf("%.2f%%", v2*100)}
+		return "盘中强势", fmt.Sprintf("%.2f%%", v2*100)
 	case 0x1d:
-		return unusualDecoded{Desc: "急速拉升", Value: fmt.Sprintf("%.2f%%", v2*100)}
+		return "急速拉升", fmt.Sprintf("%.2f%%", v2*100)
 	case 0x1e:
-		return unusualDecoded{Desc: "急速下跌", Value: fmt.Sprintf("%.2f%%", v2*100)}
+		return "急速下跌", fmt.Sprintf("%.2f%%", v2*100)
 	default:
-		return unusualDecoded{}
+		return "", ""
 	}
 }

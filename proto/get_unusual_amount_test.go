@@ -29,6 +29,27 @@ func buildLimitGroupPayload(direction byte, subType byte, price, lots float32) [
 	return buf
 }
 
+func parseAmountRecord(t *testing.T, eventType byte, payload []byte) UnusualData {
+	t.Helper()
+	data := make([]byte, 2+32)
+	data[0] = 1
+	data[2+9] = eventType
+	copy(data[2+15:], payload)
+	main := NewGetUnusual(nil)
+	mac := NewMACMarketMonitor(nil)
+	if err := main.ParseResponse(&RespHeader{}, data); err != nil {
+		t.Fatal(err)
+	}
+	if err := mac.ParseResponse(&RespHeader{}, data); err != nil {
+		t.Fatal(err)
+	}
+	got, other := main.Response().List[0], mac.Response().List[0]
+	if got.Amount != other.Amount || got.HasAmount != other.HasAmount || got.Value != other.Value {
+		t.Fatalf("两种行情源解码结果不一致: %+v / %+v", got, other)
+	}
+	return got
+}
+
 // 单位口径来自 2026-11-27 通达信客户端截图逐条核对：
 // 主力买卖/大单/竞价试买的第三段是股数，涨跌停组是封单量（手）。
 func TestUnusualAmountUnits(t *testing.T) {
@@ -116,7 +137,7 @@ func TestUnusualAmountUnits(t *testing.T) {
 
 	for _, item := range cases {
 		t.Run(item.name, func(t *testing.T) {
-			got := unpackUnusualByType(item.eventType, item.payload)
+			got := parseAmountRecord(t, item.eventType, item.payload)
 			if got.Desc != item.wantDesc {
 				t.Fatalf("desc = %q, want %q", got.Desc, item.wantDesc)
 			}
@@ -139,7 +160,7 @@ func TestUnusualAmountUnits(t *testing.T) {
 // 这条用例钉住「不要拿 v2/v3 复算封单金额」。
 func TestLimitGroupAmountDoesNotUseRawV2V3(t *testing.T) {
 	payload := buildLimitGroupPayload(0x00, 0x02, 16.17, 210828)
-	got := unpackUnusualByType(0x14, payload)
+	got := parseAmountRecord(t, 0x14, payload)
 	if got.Value != "16.17/210828.00" {
 		t.Fatalf("value = %q", got.Value)
 	}

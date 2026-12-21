@@ -1,6 +1,9 @@
 package gotdx
 
 import (
+	"encoding/binary"
+	"encoding/json"
+	"math"
 	"testing"
 	"time"
 
@@ -73,6 +76,47 @@ func TestNewMACExUsesMacExAddressAsPrimary(t *testing.T) {
 	}
 	if client.opt.MacExTCPAddress != "4.4.4.4:7727" {
 		t.Fatalf("unexpected mac ex tcp address: %q", client.opt.MacExTCPAddress)
+	}
+}
+
+// 主站和 MAC 报价使用手，K 线使用股，财务接口的流通股本以万股返回。
+func TestTurnoverFinanceUnits(t *testing.T) {
+	addr, stop := fakeMACServer(t, func(method uint16, payload []byte) []byte {
+		switch method {
+		case proto.KMSG_CMD1:
+			return fakeHello1Body()
+		case proto.KMSG_FINANCEINFO:
+			body := make([]byte, 256)
+			body[0] = 1
+			copy(body[3:9], "000001")
+			binary.LittleEndian.PutUint32(body[9:13], math.Float32bits(1940568.5))
+			return body
+		}
+		return nil
+	})
+	defer stop()
+	c := New(WithTCPAddress(addr), WithTCPAddressPool(), WithPoolSize(1), WithTimeoutSec(2))
+	if _, err := c.Connect(); err != nil {
+		t.Fatal(err)
+	}
+	defer c.Disconnect()
+	key := stockKey{Market: types.MarketSZ.Uint8(), Code: "000001"}
+	shares := c.loadFloatSharesMap(c, []stockKey{key})
+	quotes := []proto.SecurityQuote{{Market: key.Market, Code: key.Code, Vol: 1946068}}
+	list := []proto.QuoteListItem{{Market: key.Market, Code: key.Code, Vol: 1946068}}
+	profile := &proto.GetVolumeProfileReply{Vol: 1946068}
+	bars := []proto.SecurityBar{{Vol: 194606880}}
+	applyTurnoverToSecurityQuotes(quotes, shares)
+	applyTurnoverToQuoteList(list, shares)
+	applyTurnoverToVolumeProfile(profile, shares[key])
+	applyTurnoverToBars(bars, shares[key])
+	for name, got := range map[string]float64{
+		"detail": quotes[0].Turnover, "list": list[0].Turnover,
+		"profile": profile.Turnover, "bar": bars[0].Turnover,
+	} {
+		if got != 1.00 {
+			t.Errorf("%s turnover = %.2f%%, want 1.00%%", name, got)
+		}
 	}
 }
 
@@ -178,21 +222,34 @@ func TestRound2(t *testing.T) {
 	}
 }
 
-func TestOpeningBarUsesFirstTradeAndRollsPreClose(t *testing.T) {
-	first := proto.SecurityBar{PreClose: 10, Close: 10.2, DateTime: time.Date(2026, 12, 14, 9, 31, 0, 0, time.Local)}
+func TestBuild930SecurityBarPopulatesYMDFields(t *testing.T) {
+	day := time.Date(2026, 10, 16, 9, 31, 0, 0, time.Local)
+	ref := proto.SecurityBar{
+		Year:     day.Year(),
+		Month:    int(day.Month()),
+		Day:      day.Day(),
+		Hour:     9,
+		Minute:   31,
+		DateTime: day,
+		PreClose: 10.0,
+		Open:     10.2,
+		Close:    10.3,
+	}
 
-	bar := openingBar(&first, 10.1, 5)
-
+	bar := build930SecurityBar(ref, 10.1, 25)
+	if bar.Year != 2026 || bar.Month != 10 || bar.Day != 16 || bar.Hour != 9 || bar.Minute != 30 {
+		t.Fatalf("unexpected wall-clock fields: %04d-%02d-%02d %02d:%02d", bar.Year, bar.Month, bar.Day, bar.Hour, bar.Minute)
+	}
+	if !bar.DateTime.Equal(time.Date(2026, 10, 16, 9, 30, 0, 0, time.Local)) {
+		t.Fatalf("unexpected datetime: %v", bar.DateTime)
+	}
 	if bar.Open != 10.1 || bar.High != 10.1 || bar.Low != 10.1 || bar.Close != 10.1 {
-		t.Fatalf("09:30 线开高低收应都取首笔成交价: %+v", bar)
+		t.Fatalf("unexpected OHLC: %+v", bar)
 	}
-	if bar.PreClose != 10 || first.PreClose != 10.1 {
-		t.Fatalf("09:30 线沿用原昨收、09:31 线昨收改为首笔价: %v / %v", bar.PreClose, first.PreClose)
+	if bar.PreClose != 10.0 || bar.Vol != 2500 || bar.Amount != 25250 {
+		t.Fatalf("unexpected volume/amount/preclose: %+v", bar)
 	}
-	if bar.Vol != 5 || bar.Amount != 5*10.1*100 {
-		t.Fatalf("量额口径不对: %v / %v", bar.Vol, bar.Amount)
-	}
-	if got := bar.DateTime.Format("15:04"); got != "09:30" {
-		t.Fatalf("时间应为 09:30，得到 %s", got)
+	if _, err := json.Marshal(bar); err != nil {
+		t.Fatalf("marshal synthetic 09:30 bar failed: %v", err)
 	}
 }

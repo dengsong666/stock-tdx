@@ -2,6 +2,7 @@ package quotes
 
 import (
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -9,11 +10,78 @@ import (
 	"github.com/bensema/gotdx/proto"
 )
 
+func TestFetchSplitsAtEightyWithoutLosingTail(t *testing.T) {
+	var codes []string
+	for i := 1; i <= 160; i++ {
+		codes = append(codes, fmt.Sprintf("%06d", i))
+	}
+	codes = append(codes, "600519")
+	var sizes []int
+	client := &fakeMACClient{}
+	client.onQuery = func(markets []uint8, batch []string, _ [20]byte) {
+		sizes = append(sizes, len(batch))
+		if len(markets) != len(batch) || (batch[0] == "600519" && markets[0] != 1) {
+			t.Fatalf("markets=%v batch=%v", markets, batch)
+		}
+		client.reply = &proto.MACSymbolQuotesReply{}
+		for _, code := range batch {
+			if code != "000080" {
+				client.reply.Stocks = append(client.reply.Stocks, proto.MACSymbolQuoteItem{Symbol: code})
+			}
+		}
+	}
+	service := newService([]string{"host"}, 3, func(string, int) macSymbolQuoteClient { return client })
+	got, err := service.Fetch(codes)
+	if err != nil || !reflect.DeepEqual(sizes, []int{80, 80, 1}) || len(got.Quotes) != 160 || got.Quotes["600519"].Code != "600519" || !reflect.DeepEqual(got.MissingCodes, []string{"000080"}) {
+		t.Fatalf("sizes=%v returned=%d missing=%v error=%v", sizes, len(got.Quotes), got.MissingCodes, err)
+	}
+}
+
 type fakeMACClient struct {
 	reply        *proto.MACSymbolQuotesReply
 	err          error
 	onQuery      func(markets []uint8, codes []string, bitmap [20]byte)
 	disconnected *int
+}
+
+func TestStockQuoteBoardState(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		override   map[string]any
+	}{
+		{"涨停", "up", nil},
+		{"跌停", "down", map[string]any{"close": 1.78, "bid_price": 0, "bid_volume": 0, "ask_price": 1.78, "ask_volume": 1}},
+		{"最新价仍涨停但有卖单", "open", map[string]any{"bid_price": 2.17, "ask_price": 2.18, "ask_volume": 1}},
+		{"成交价已开板", "open", map[string]any{"close": 2.17}},
+		{"无涨跌停限制", "unlimited", map[string]any{"buy_price_limit": 0, "sell_price_limit": 0}},
+		{"无挂单", "unknown", map[string]any{"bid_price": 0, "bid_volume": 0}},
+		{"卖一量缺失", "unknown", map[string]any{"ask_volume": nil}},
+		{"卖一价格式错误", "unknown", map[string]any{"ask_price": "0"}},
+		{"卖一价量不符", "unknown", map[string]any{"ask_price": 2.18}},
+		{"负数", "unknown", map[string]any{"ask_volume": -1}},
+		{"跌停价缺失", "unknown", map[string]any{"sell_price_limit": nil}},
+		{"精度缺失", "unknown", map[string]any{"decimal_point": nil}},
+		{"成交价越界", "unknown", map[string]any{"close": 2.19}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			values := map[string]any{"decimal_point": uint32(2), "buy_price_limit": float32(2.18), "sell_price_limit": float32(1.78),
+				"close": 2.18, "bid_price": float32(2.18), "bid_volume": uint32(295286), "ask_price": 0, "ask_volume": 0}
+			for key, value := range tc.override {
+				if value == nil {
+					delete(values, key)
+				} else {
+					values[key] = value
+				}
+			}
+			q := stockQuoteFromItem("002005", values)
+			if q.BoardState != tc.want {
+				t.Fatalf("want %s, got %+v", tc.want, q)
+			}
+			if tc.want == "up" && (q.BidVolume != 295286 || q.BidPrice != 2.18 || q.LimitDownPrice != 1.78) {
+				t.Fatalf("unexpected fields: %+v", q)
+			}
+		})
+	}
 }
 
 // MACSymbolQuotes 返回预设协议结果并记录查询参数。
@@ -100,7 +168,7 @@ func TestServiceFetchAndHostFailover(t *testing.T) {
 	if !reflect.DeepEqual(gotCodes, []string{"600519", "300750", "920799"}) {
 		t.Fatalf("unexpected codes: %#v", gotCodes)
 	}
-	if gotBitmap != quoteFieldBitmap {
+	if gotBitmap != ([20]byte{0xbf, 0, 0x1e, 0x83, 0x03, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0x38}) {
 		t.Fatalf("unexpected bitmap: %x", gotBitmap)
 	}
 	quote := result.Quotes["600519"]

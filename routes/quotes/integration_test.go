@@ -55,9 +55,10 @@ func TestQuoteHandlerIntegration(t *testing.T) {
 	}
 	for _, code := range []string{"600519", "300750", "000001"} {
 		quote, ok := payload.Data.Quotes[code]
-		if !ok || quote.Price <= 0 || quote.PreviousClose <= 0 || quote.LimitUpPrice <= 0 {
+		if !ok || quote.Price <= 0 || quote.PreviousClose <= 0 || quote.LimitUpPrice <= 0 || quote.LimitDownPrice <= 0 || quote.BoardState == "" {
 			t.Fatalf("invalid live quote code=%s quote=%#v missing=%v", code, quote, payload.Data.MissingCodes)
 		}
+		t.Logf("code=%s quote=%+v", code, quote)
 	}
 	raw, err := json.Marshal(payload)
 	if err != nil {

@@ -14,29 +14,41 @@ import (
 
 const defaultTimeoutSec = 3
 
-// quoteFieldBitmap 启用昨收、开高低收、成交量、成交额、更新时间、价格精度、涨停价，
+// quoteFieldBitmap 启用昨收、开高低收、成交量、成交额、更新时间、价格精度、涨跌停价、买卖一价量，
 // 以及资金流字段：今日主力净额（位 0x38）与 DDX/DDY/DDZ（位 0x73~0x75）。
 // DDX 与同花顺「dde大单净量」、主力净额与「dde大单净额」同口径（2026-12-02 实测相关 0.99），
 // 但两家逐股大单判定不同：整体比值约 1.01，个别票差一倍且方向不定，不能与同花顺字段混用。
-var quoteFieldBitmap = [20]byte{0xbf, 0x00, 0x18, 0x80, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x38}
+var quoteFieldBitmap = gotdx.MACFieldBitmap(
+	gotdx.MACFieldPreClose, gotdx.MACFieldOpen, gotdx.MACFieldHigh, gotdx.MACFieldLow, gotdx.MACFieldClose,
+	gotdx.MACFieldVol, gotdx.MACFieldAmount, gotdx.MACFieldServerUpdateDate, gotdx.MACFieldServerUpdateTime,
+	gotdx.MACFieldDecimalPoint, gotdx.MACFieldBuyPriceLimit, gotdx.MACFieldSellPriceLimit,
+	gotdx.MACFieldBidPrice, gotdx.MACFieldAskPrice, gotdx.MACFieldBidVolume, gotdx.MACFieldAskVolume,
+	gotdx.MACFieldMainNetAmount, gotdx.MACFieldDDX, gotdx.MACFieldDDY, gotdx.MACFieldDDZ,
+)
 
 // StockQuote 是提供给内部业务服务的统一股票行情结构。
 type StockQuote struct {
-	Code          string  `json:"code"`
-	Price         float64 `json:"price"`
-	Change        float64 `json:"chg"`
-	High          float64 `json:"high"`
-	Low           float64 `json:"low"`
-	Open          float64 `json:"open"`
-	PreviousClose float64 `json:"prev_close"`
-	LimitUpPrice  float64 `json:"limit_up_price"`
-	Volume        float64 `json:"vol"`             // 今日成交量（手）
-	Amount        float64 `json:"amount"`          // 今日成交额（元）
-	MainNetAmount float64 `json:"main_net_amount"` // 今日主力（大单）净额（元）
-	DDX           float64 `json:"ddx"`             // 当日累计大单净量（占流通盘 %）
-	DDY           float64 `json:"ddy"`             // 涨跌动因，口径待确认
-	DDZ           float64 `json:"ddz"`             // 大单差分，口径待确认
-	UpdatedAt     string  `json:"updated_at"`
+	Code           string  `json:"code"`
+	Price          float64 `json:"price"`
+	Change         float64 `json:"chg"`
+	High           float64 `json:"high"`
+	Low            float64 `json:"low"`
+	Open           float64 `json:"open"`
+	PreviousClose  float64 `json:"prev_close"`
+	LimitUpPrice   float64 `json:"limit_up_price"`
+	LimitDownPrice float64 `json:"limit_down_price"`
+	BidPrice       float64 `json:"bid_price"`
+	AskPrice       float64 `json:"ask_price"`
+	BidVolume      uint32  `json:"bid_volume"`
+	AskVolume      uint32  `json:"ask_volume"`
+	BoardState     string  `json:"board_state"`
+	Volume         float64 `json:"vol"`             // 今日成交量（手）
+	Amount         float64 `json:"amount"`          // 今日成交额（元）
+	MainNetAmount  float64 `json:"main_net_amount"` // 今日主力（大单）净额（元）
+	DDX            float64 `json:"ddx"`             // 当日累计大单净量（占流通盘 %）
+	DDY            float64 `json:"ddy"`             // 涨跌动因，口径待确认
+	DDZ            float64 `json:"ddz"`             // 大单差分，口径待确认
+	UpdatedAt      string  `json:"updated_at"`
 }
 
 // FetchResult 同时返回成功行情和 TDX 未返回的股票代码。
@@ -167,6 +179,7 @@ func (service *Service) FetchIndexes(indexes []IndexRequest) (FetchResult, error
 			}
 			quote := stockQuoteFromItem(code, item.Values)
 			quote.Code = key
+			quote.BoardState = "unlimited"
 			quotes[key] = quote
 		}
 	}
@@ -193,7 +206,7 @@ func (service *Service) query(markets []uint8, codes []string) (*proto.MACSymbol
 		index := (preferred + offset) % len(service.hosts)
 		host := service.hosts[index]
 		client := service.newClient(host, service.timeoutSec)
-		reply, err := client.MACSymbolQuotes(markets, codes, quoteFieldBitmap)
+		reply, err := queryBatches(client, markets, codes)
 		_ = client.Disconnect()
 		if err == nil {
 			service.setPreferredHost(index)
@@ -204,6 +217,23 @@ func (service *Service) query(markets []uint8, codes []string) (*proto.MACSymbol
 	}
 
 	return nil, lastErr
+}
+
+// queryBatches 复用同一主站连接。实测单次请求超过 80 个代码时成功响应只覆盖前 80 个。
+func queryBatches(client macSymbolQuoteClient, markets []uint8, codes []string) (*proto.MACSymbolQuotesReply, error) {
+	const batchSize = 80
+	all := &proto.MACSymbolQuotesReply{Stocks: make([]proto.MACSymbolQuoteItem, 0, len(codes))}
+	for start := 0; start < len(codes); start += batchSize {
+		end := min(start+batchSize, len(codes))
+		batch, err := client.MACSymbolQuotes(markets[start:end], codes[start:end], quoteFieldBitmap)
+		if err != nil {
+			return nil, err
+		}
+		if batch != nil {
+			all.Stocks = append(all.Stocks, batch.Stocks...)
+		}
+	}
+	return all, nil
 }
 
 // preferredHost 返回当前优先主站下标。
@@ -242,62 +272,112 @@ func marketForCode(code string) (uint8, error) {
 
 // stockQuoteFromItem 将动态字段值转换成稳定的业务行情结构。
 func stockQuoteFromItem(code string, values map[string]any) StockQuote {
-	decimalPoint := int(numberValue(values["decimal_point"]))
-	if decimalPoint < 0 || decimalPoint > 6 {
+	precision, precisionOK := numericValue(values["decimal_point"])
+	decimalPoint := int(precision)
+	if !precisionOK || decimalPoint < 0 || decimalPoint > 6 || precision != float64(decimalPoint) {
 		decimalPoint = 2
+		precisionOK = false
 	}
 	previousClose := roundTo(numberValue(values["pre_close"]), decimalPoint)
 	price := roundTo(numberValue(values["close"]), decimalPoint)
-	limitUpPrice := roundTo(numberValue(values["buy_price_limit"]), decimalPoint)
-	if limitUpPrice < 0 {
-		limitUpPrice = 0
-	}
 	change := 0.0
 	if previousClose > 0 {
 		change = roundTo((price-previousClose)/previousClose*100, 2)
 	}
 
-	return StockQuote{
-		Code:          code,
-		Price:         price,
-		Change:        change,
-		High:          roundTo(numberValue(values["high"]), decimalPoint),
-		Low:           roundTo(numberValue(values["low"]), decimalPoint),
-		Open:          roundTo(numberValue(values["open"]), decimalPoint),
-		PreviousClose: previousClose,
-		LimitUpPrice:  limitUpPrice,
-		Volume:        numberValue(values["vol"]),
-		Amount:        math.Round(numberValue(values["amount"])),
-		MainNetAmount: math.Round(numberValue(values["main_net_amount"])),
-		DDX:           roundTo(numberValue(values["ddx"]), 4),
-		DDY:           roundTo(numberValue(values["ddy"]), 4),
-		DDZ:           roundTo(numberValue(values["ddz"]), 4),
-		UpdatedAt:     formatUpdatedAt(uint32Value(values["server_update_date"]), uint32Value(values["server_update_time"])),
+	quote := StockQuote{
+		Code:           code,
+		Price:          price,
+		Change:         change,
+		High:           roundTo(numberValue(values["high"]), decimalPoint),
+		Low:            roundTo(numberValue(values["low"]), decimalPoint),
+		Open:           roundTo(numberValue(values["open"]), decimalPoint),
+		PreviousClose:  previousClose,
+		LimitUpPrice:   max(0, roundTo(numberValue(values["buy_price_limit"]), decimalPoint)),
+		LimitDownPrice: max(0, roundTo(numberValue(values["sell_price_limit"]), decimalPoint)),
+		BidPrice:       roundTo(numberValue(values["bid_price"]), decimalPoint),
+		AskPrice:       roundTo(numberValue(values["ask_price"]), decimalPoint),
+		BidVolume:      uint32Value(values["bid_volume"]),
+		AskVolume:      uint32Value(values["ask_volume"]),
+		BoardState:     "unknown",
+		Volume:         numberValue(values["vol"]),
+		Amount:         math.Round(numberValue(values["amount"])),
+		MainNetAmount:  math.Round(numberValue(values["main_net_amount"])),
+		DDX:            roundTo(numberValue(values["ddx"]), 4),
+		DDY:            roundTo(numberValue(values["ddy"]), 4),
+		DDZ:            roundTo(numberValue(values["ddz"]), 4),
+		UpdatedAt:      formatUpdatedAt(uint32Value(values["server_update_date"]), uint32Value(values["server_update_time"])),
+	}
+	if precisionOK {
+		quote.BoardState = quote.boardState(values)
+	}
+	return quote
+}
+
+// boardState 只判断本次盘口。缺失的对手盘字段不能当作明确返回的零挂单。
+func (q StockQuote) boardState(values map[string]any) string {
+	for _, key := range []string{"buy_price_limit", "sell_price_limit", "bid_price", "ask_price", "bid_volume", "ask_volume"} {
+		value, ok := numericValue(values[key])
+		if !ok || value < 0 || (strings.HasSuffix(key, "_volume") && (value > math.MaxUint32 || value != math.Trunc(value))) {
+			return "unknown"
+		}
+	}
+	if q.Price <= 0 || (q.BidVolume == 0 && q.AskVolume == 0) ||
+		(q.BidPrice == 0) != (q.BidVolume == 0) || (q.AskPrice == 0) != (q.AskVolume == 0) {
+		return "unknown"
+	}
+	if q.LimitUpPrice == 0 && q.LimitDownPrice == 0 {
+		return "unlimited"
+	}
+	if q.LimitDownPrice <= 0 || q.LimitUpPrice <= q.LimitDownPrice ||
+		q.Price < q.LimitDownPrice || q.Price > q.LimitUpPrice ||
+		q.BidPrice > q.LimitUpPrice || (q.BidPrice > 0 && q.BidPrice < q.LimitDownPrice) ||
+		q.AskPrice > q.LimitUpPrice || (q.AskPrice > 0 && q.AskPrice < q.LimitDownPrice) ||
+		(q.AskPrice > 0 && q.BidPrice >= q.AskPrice) {
+		return "unknown"
+	}
+	switch {
+	case q.Price == q.LimitUpPrice && q.BidPrice == q.LimitUpPrice && q.BidVolume > 0 && q.AskVolume == 0:
+		return "up"
+	case q.Price == q.LimitDownPrice && q.AskPrice == q.LimitDownPrice && q.AskVolume > 0 && q.BidVolume == 0:
+		return "down"
+	default:
+		return "open"
 	}
 }
 
 // numberValue 将协议动态字段中的常见数值类型统一转换为 float64。
 func numberValue(value any) float64 {
+	number, _ := numericValue(value)
+	return number
+}
+
+func numericValue(value any) (float64, bool) {
+	var number float64
 	switch typed := value.(type) {
 	case float64:
-		return typed
+		number = typed
 	case float32:
-		return float64(typed)
+		number = float64(typed)
 	case int:
-		return float64(typed)
+		number = float64(typed)
 	case int32:
-		return float64(typed)
+		number = float64(typed)
 	case int64:
-		return float64(typed)
+		number = float64(typed)
 	case uint:
-		return float64(typed)
+		number = float64(typed)
 	case uint32:
-		return float64(typed)
+		number = float64(typed)
 	case uint64:
-		return float64(typed)
+		number = float64(typed)
 	default:
-		return 0
+		return 0, false
 	}
+	if math.IsNaN(number) || math.IsInf(number, 0) {
+		return 0, false
+	}
+	return number, true
 }
 
 // uint32Value 将协议动态字段转换为更新时间使用的 uint32。

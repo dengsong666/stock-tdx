@@ -35,11 +35,17 @@ func TestQuoteHandlerSuccess(t *testing.T) {
 	fetcher := &fakeFetcher{result: FetchResult{
 		Quotes: map[string]StockQuote{
 			"600519": {
-				Code:          "600519",
-				Price:         1297.41,
-				Change:        0.42,
-				PreviousClose: 1292.01,
-				LimitUpPrice:  1421.21,
+				Code:           "600519",
+				Price:          1297.41,
+				Change:         0.42,
+				PreviousClose:  1292.01,
+				LimitUpPrice:   1421.21,
+				LimitDownPrice: 1162.81,
+				BidPrice:       1297.40,
+				AskPrice:       1297.41,
+				BidVolume:      45,
+				AskVolume:      12,
+				BoardState:     "open",
 			},
 		},
 		MissingCodes: []string{"300750"},
@@ -55,6 +61,11 @@ func TestQuoteHandlerSuccess(t *testing.T) {
 	}
 	if strings.Contains(recorder.Body.String(), `"market"`) {
 		t.Fatalf("response must not expose market: %s", recorder.Body.String())
+	}
+	for _, field := range []string{`"limit_down_price":1162.81`, `"bid_price":1297.4`, `"ask_price":1297.41`, `"bid_volume":45`, `"ask_volume":12`, `"board_state":"open"`} {
+		if !strings.Contains(recorder.Body.String(), field) {
+			t.Fatalf("missing %s in response %s", field, recorder.Body.String())
+		}
 	}
 
 	var payload struct {
